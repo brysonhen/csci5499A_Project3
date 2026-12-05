@@ -1,0 +1,88 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Project 3</title>
+<style>
+  body { max-width: 800px; margin: 20px auto; padding: 0 16px; font-family: Arial, sans-serif; line-height: 1.5; background: #fff; color: #000; }
+  img { max-width: 100%; }
+  table { border-collapse: collapse; font-size: 14px; }
+  td, th { border: 1px solid #999; padding: 3px 8px; text-align: left; }
+  .gifs img { width: 32%; }
+</style>
+</head>
+<body>
+
+<h1>Project 3: Action Chunking and Flow Matching on PushT</h1>
+<p>Bryson Henderson</p>
+
+<h2>Setup</h2>
+<p>Google Colab, CPU with 2 threads. Python 3.13.18, torch 2.14.1, numpy 2.4.6, gym-pusht, pymunk below version 7.</p>
+<p>Starter code: I used the data file from the <a href="https://github.com/berkeleydeeprlcourse/homework_spring2026/tree/main/hw1">UC Berkeley CS 185/285 Spring 2026 Homework 1 starter code</a> for downloading and loading the PushT demonstrations, the Normalizer class, and the function that finds valid chunk start indices. I wrote the episode split, chunk building, both policies, their losses and samplers, the training loops, and my own rollout and evaluation code. My evaluation is adapted from the starter evaluation helper but uses my own seed lists, records success rate, and does not use Weights and Biases.</p>
+<p>Both models are MLPs with three hidden layers of width 128 and ReLU, trained with Adam (learning rate 0.0003), batch size 128, for 20,000 steps. Chunk length K = 8. Seed 0 for the episode split and training. Validation rollouts use reset seeds 0 to 49 (only for choosing checkpoints), and the final test uses reset seeds 1000 to 1029. For the flow policy, the noise seed for each test episode is the same as its reset seed.</p>
+<table>
+<tr><th></th><th>MSE policy</th><th>Flow policy</th></tr>
+<tr><td>Network inputs / outputs</td><td>5 / 16</td><td>22 / 16</td></tr>
+<tr><td>Training time (20,000 steps plus validation rollouts)</td><td>230.0 s</td><td>233.0 s</td></tr>
+<tr><td>Chosen checkpoint (by validation score)</td><td>step 15,000 (0.451)</td><td>step 20,000 (0.286)</td></tr>
+<tr><td>Test rollout time, 30 episodes</td><td>10.9 s</td><td>12.5 s</td></tr>
+</table>
+
+<h2>Part 1, Task 1: Demonstrations</h2>
+<p>The dataset has 206 demonstration episodes (25,650 steps). I split by whole episode, 80/20 with seed 0: 164 training episodes and 42 validation episodes. That gives 19,330 training chunks and 4,878 validation chunks. Observations have shape (N, 5) and action chunks have shape (N, 8, 2). The normalizer was fit on training demos only and reused in both parts.</p>
+<img src="figures/demo.png" alt="demo">
+<p>One action is a 2D target position (x, y) for the pusher in the 512 x 512 workspace. The simulator moves the pusher toward that point with a PD controller, so it is not a force. A chunk is 8 of these targets in a row.</p>
+<p>A chunk cannot cross an episode boundary because the actions after the boundary belong to a different demo with a different T position. That chunk would pair an observation with actions that make no sense for it, so chunks only start where all 8 actions are inside the same episode.</p>
+
+<h2>Part 1, Task 2: MSE policy</h2>
+<img src="figures/mse_loss.png" alt="mse loss">
+<p>The network takes the 5 observation values and outputs 16 numbers, reshaped into 8 actions. The loss is the mean squared error against the normalized expert chunk. Training loss keeps dropping, but validation loss levels off around 0.10 after about 2,500 steps, so the model starts fitting the training demos more than the general task. I chose the checkpoint using validation rollouts (step 15,000) and saved it with the normalizer statistics.</p>
+<p>Squared error is minimized by the average of the targets. If the demos show different valid chunks for a similar observation, like going around the T on the left or on the right, MSE regression predicts something in between, which might not be a valid move at all.</p>
+
+<h2>Part 1, Task 3: MSE results</h2>
+<p>Test score: <b>0.372 +/- 0.384</b>. Success rate: <b>3.3%</b> (1 of 30).</p>
+<img src="figures/mse_best.png" alt="mse best">
+<img src="figures/mse_worst.png" alt="mse worst">
+<p>The scores are very spread out. Nine test episodes scored above 0.8, and seed 1010 succeeded in 72 steps. But ten episodes scored below 0.05. In the worst one (seed 1023), the pusher goes to a spot near the target and stays there without ever touching the T. This looks like the averaging problem: the policy picks a position between the choices in the demos instead of committing to one.</p>
+<p>Low imitation loss and high task performance are different things. The loss measures how close one predicted chunk is to the expert chunk on demo states. In the simulator, small errors push the policy into states the demos never covered, the errors build up, and the reward only counts how much the T overlaps the target. My validation loss was almost flat while the validation score moved between 0.26 and 0.45, so the loss alone would not have told me which checkpoint was best.</p>
+
+<h2>Part 2, Task 1: Flow-matching examples</h2>
+<p>For each expert chunk A, I draw noise eps of the same shape and a time tau from 0 to 1, then build A_tau = (1 - tau) eps + tau A and the target velocity u = A - eps. The velocity network gets the observation (5), the flattened noisy chunk (16), and tau (1), so 22 inputs, and outputs 16 numbers.</p>
+<p>Shape and endpoint check output:</p>
+<pre>tau=0.0: A_tau matches eps: True
+tau=1.0: A_tau matches A: True
+obs (4, 5)  A_tau (4, 8, 2)  tau (4, 1)  target u (4, 8, 2)  net output (4, 8, 2)</pre>
+<p>At sampling time the network only gets the observation, the current noisy chunk, and tau. It never gets the clean chunk.</p>
+
+<h2>Part 2, Task 2: Training the velocity model</h2>
+<img src="figures/fm_loss.png" alt="flow loss">
+<p>I used the same layers, optimizer, batch size, and number of steps as Part 1. The only difference is the input size (22 instead of 5). Training took 233.0 s compared with 230.0 s. Train and validation loss stay close together and both keep slowly falling. The validation loss uses fixed noise so it is comparable across steps.</p>
+<p>The loss values (around 0.30) cannot be compared with Part 1 (around 0.10). Part 1 predicts the action coordinates directly, while Part 2 predicts a velocity from noise to the chunk. Even a perfect flow model has leftover error because many different noise and chunk pairs pass through the same point, so the two numbers measure different things.</p>
+
+<h2>Part 2, Task 3: Generating chunks and comparing</h2>
+<p>At each policy query I draw fresh Gaussian noise and run 10 forward Euler steps, z = z + (1/10) v(o, z, n/10), with the observation held fixed. Then I denormalize and clip the final chunk and execute its 8 actions. The 10 steps are network calls, not pushes. Pushing only starts after the chunk is made.</p>
+<table>
+<tr><th>Policy</th><th>Test score (mean +/- std)</th><th>Success rate</th><th>Rollout time (30 episodes)</th><th>Time per chunk query</th></tr>
+<tr><td>MSE (Part 1)</td><td>0.372 +/- 0.384</td><td>3.3% (1/30)</td><td>10.9 s</td><td>1 network call</td></tr>
+<tr><td>Flow matching, N = 10</td><td>0.294 +/- 0.231</td><td>0% (0/30)</td><td>12.5 s</td><td>1.48 ms (10 calls, about 0.09 ms each)</td></tr>
+</table>
+<p>Both use the same 30 test seeds. The MSE policy had the higher average, but the two failed in different ways. MSE was all or nothing: 9 episodes above 0.8 and 10 below 0.05. Flow matching had a lower spread: only one episode above 0.8 (seed 1005, 0.817) and 8 below 0.05, with most episodes in the middle. It usually reaches and moves the T, but it does not line it up precisely. Seed 1023 shows the difference clearly. MSE scored 0.0 there by stopping in empty space, while flow matching scored 0.627.</p>
+<img src="figures/fm_samples.png" alt="flow samples">
+<p>From the same starting observation (test seed 1000), five samples give clearly different chunks. Two head right toward the T, one goes down and to the left, and one barely moves. This shows the policy is not collapsing to a single average. But variety alone does not mean every sample is useful: the down-left sample moves away from the T.</p>
+<img src="figures/fm_best.png" alt="flow best">
+<img src="figures/fm_worst.png" alt="flow worst">
+<p>In the best flow episode (seed 1005) the T ends up overlapping most of the target, but it stays rotated. In the worst one (seed 1001) the pusher pushes the T away from the target and off toward the edge.</p>
+<p>With 30 test episodes, one trained model each, and a standard deviation of 0.2 to 0.4, the gap between 0.372 and 0.294 is not strong evidence that either method is better in general. I chose the flow checkpoint using validation only and saved it unchanged.</p>
+
+<h2>Rollout animations</h2>
+<p>Left to right: MSE best (seed 1010), MSE worst (seed 1023), flow best (seed 1005), flow worst (seed 1001).</p>
+<div class="gifs">
+<img src="figures/mse_best.gif" alt="mse best gif">
+<img src="figures/mse_worst.gif" alt="mse worst gif">
+<img src="figures/fm_best.gif" alt="flow best gif">
+<img src="figures/fm_worst.gif" alt="flow worst gif">
+</div>
+
+</body>
+</html>
